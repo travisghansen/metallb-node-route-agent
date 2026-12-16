@@ -11,6 +11,10 @@ To achieve this goal the agent creates/manages a specific routing table and
 directs all traffic from relevant `LoadBalancer` IPs to route through the
 configured `metallb` `peers`.
 
+`metallb` must be configured using `CRDs` (`BGPPeer`, `IPAddressPool`,
+`BGPAdvertisement`), the legacy `configmap` based configuration is not
+supported.
+
 It is assumed this application will entirely manage the `TABLE_NAME` routing
 table along with all rules referencing the table. In other words, any manually
 created `rules` or `routes` in the table will be considered 'imposters' and
@@ -24,6 +28,10 @@ container.
 
 Additionally if you have multiple paths (bgp peers) you likely want to ensure
 your nodes have the sysctl `net.ipv4.fib_multipath_use_neigh` set to `1`.
+
+The agent exits if the k8s api denies access (`401`/`403`) to any resource it
+watches, ie: missing or incorrect RBAC. Other api errors are retried with
+backoff.
 
 If you would like to remain peered to the `BGPPeer` but prefer _not_ to have a
 specific `BGPPeer` included in the routing table you can add the label:
@@ -57,17 +65,74 @@ permanent, or dynamic based on some external health checks etc.
   - will fallback to the value in
     `/var/run/secrets/kubernetes.io/serviceaccount/namespace` if possible
   - will use `metallb-system` as a last resort
-- `METALLB_CONFIGMAP_NAME` - name of the `metallb` `configmap`
-  - default: `config`
-- `METALLB_STATIC_FILE` - a static file on the filesystem to monitor (mostly
-  for development purposes). If set the k8s watch is disabled entirely.
-- `METALLB_USE_CRDS` - prefer `CRDs` over configmap
 - `LOG_LEVEL` - `error|warn|info|verbose|debug|silly`
   - default: `info`
 - `CLEANANDEXIT` - if equals `1` then all rules/tables will be deleted and the
   process will exit
 - `ONESHOT` - if equals `1` then then reconciliation will complete once and the
   process will exit (useful as a cronjob for example)
+- `FRRK8S_SESSION_HEALTH` - if equals `1` then nexthops whose BGP sessions are
+  down are removed from the routing table (see below)
+  - default: unset (disabled)
+- `FRRK8S_SESSION_HEALTH_HOLDDOWN` - time (ms) a removed nexthop must be healthy
+  before it is restored
+  - default: 30s
+
+## bgp session health (frr-k8s)
+
+When `metallb` runs in `frr-k8s` mode the BGP (and BFD) status of each session
+is published as `BGPSessionState` (`frrk8s.metallb.io`) resources. With
+`FRRK8S_SESSION_HEALTH=1` the agent watches the states for its node and removes
+nexthops whose sessions are down. BFD is covered implicitly: when BFD is active
+for a neighbor FRR tears down the BGP session as soon as BFD fails.
+
+If the feature is enabled but the `BGPSessionState` resource does not exist the
+agent exits with an error at startup.
+
+Otherwise the logic is designed to fail open, every rule biases toward keeping
+a nexthop:
+
+- a peer is only acted upon after its session has been seen `Established` by
+  the agent, sessions which have never come up are ignored entirely
+- missing or unknown session state is treated as healthy
+- if every nexthop appears down all of them are kept
+- a removed nexthop must be healthy for `FRRK8S_SESSION_HEALTH_HOLDDOWN` before
+  it is restored
+
+When multiple `BGPPeer`s share a nexthop via the `metallb-nra/address` label
+(ie: a VIP shared by several routers) the nexthop is only removed when _all_
+of the peers behind it are down. To exclude a `BGPPeer` from health checks
+entirely (it is always treated as healthy) add the label
+`metallb-nra/session-health: "false"`.
+
+The `BGPSessionState` resources must be in the `metallb` namespace (the
+default when `frr-k8s` is deployed by `metallb`) and the agent requires
+`get/list/watch` permissions on them.
+
+Note that `frr-k8s` only refreshes `BGPSessionState` on its poll interval
+(`--poll-interval` on the `frr-status` container, default `2m`) or when the FRR
+configuration is reloaded. That interval bounds how quickly a failed session is
+acted upon. The status is only written when it changes so lowering the interval
+(ie: `5s`) adds no load to the api server, only local `vtysh` calls.
+
+### alternative: netlink
+
+A possible alternative (or complementary) source of health data is to inspect
+the node directly via netlink rather than relying on `frr-k8s`. The agent runs
+in the `host` networking namespace, as does FRR, so it can see:
+
+- the TCP sockets of the BGP sessions (`sock_diag`, ie: `ss -tn '( dport = :179
+or sport = :179 )'`), a peer without an `ESTABLISHED` socket is not up
+- the kernel neighbor (ARP/NDP) entry of each peer (`ip neigh`), `FAILED` /
+  `INCOMPLETE` indicates the peer is unreachable at layer 2
+- link state of the interface used to reach each peer
+
+This could be polled sub-second at no api server cost, works with any
+`metallb` mode (not only `frr-k8s`), and does not depend on the `frr-status`
+poll interval. However it only approximates session health: a TCP socket can be
+`ESTABLISHED` while BGP is not (ie: `OpenSent`), a silently dead peer keeps its
+socket until the BGP hold timer expires, and BFD state is not visible this way
+at all. The same fail open rules above would apply.
 
 # CNI
 
@@ -108,7 +173,7 @@ RULE_FWMARK=0x14
 # development
 
 ```
-sudo -E METALLB_STATIC_FILE=./examples/metallb-config.yaml MAX_RECONCILE_WAIT=5000 node agent.js
+sudo -E NODE_NAME=<node> METALLB_NAMESPACE=<ns> MAX_RECONCILE_WAIT=5000 node agent.js
 sudo -E CLEANANDEXIT=1 node agent.js
 
 docker build --pull -t foobar .

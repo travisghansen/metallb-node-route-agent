@@ -20,19 +20,19 @@ metadata:
   labels:
     {{- include "metallb-node-route-agent.labels" . | nindent 4 }}
 rules:
-- apiGroups:
-  - ""
-  resources:
-  - configmaps
-  verbs:
-  - get
-  - list
-  - watch
 - apiGroups: ["metallb.io"]
   resources:
   - bgppeers
   - bgpadvertisements
   - ipaddresspools
+  verbs:
+  - get
+  - list
+  - watch
+# only used when FRRK8S_SESSION_HEALTH=1
+- apiGroups: ["frrk8s.metallb.io"]
+  resources:
+  - bgpsessionstates
   verbs:
   - get
   - list

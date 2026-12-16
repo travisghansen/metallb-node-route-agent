@@ -1,3 +1,40 @@
+# v0.5.0
+
+Released 2026-12-16
+
+Breaking changes:
+
+- `metallb` must be configured using `CRDs`, support for the legacy `configmap`
+  based configuration has been removed along with `METALLB_USE_CRDS`,
+  `METALLB_CONFIGMAP_NAME`, `METALLB_STATIC_FILE` and `METALLB_STATIC_FILE_WAIT`
+  (`METALLB_USE_CRDS` is ignored if still set)
+- exit (instead of retrying forever) when the k8s api denies access (`401`/`403`)
+  to any watched resource, ie: missing or incorrect RBAC
+- exit at startup when the `metallb` `CRDs` are not available
+- the helm chart no longer grants access to `configmaps`
+
+Features:
+
+- optional frr-k8s integration (`FRRK8S_SESSION_HEALTH=1`) to quickly remove
+  nexthops whose BGP sessions (as reported by `BGPSessionState`) are down,
+  see `README.md` for details
+  - requires helm chart `0.4.4`+ for the `bgpsessionstates` RBAC
+  - fails open, never removes all nexthops, hold-down before restoring
+    (`FRRK8S_SESSION_HEALTH_HOLDDOWN`)
+  - `metallb-nra/session-health: "false"` label excludes a `BGPPeer`
+  - exits at startup if enabled but `BGPSessionState` is not available
+
+Fixes:
+
+- `BGPAdvertisement`s without `ipAddressPools` and `ipAddressPoolSelectors` now
+  select all pools (matching `metallb` behavior), previously they selected none
+- stricter validation of pool `CIDR` addresses
+
+Internal:
+
+- split `agent.js` into modules (`config`, `metallb`, `addresses`, `route-table`)
+- removed unused `js-yaml` dependency
+
 # v0.4.16
 
 Released 2026-11-25

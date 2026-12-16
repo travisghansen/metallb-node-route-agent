@@ -1,13 +1,15 @@
 const _ = require('lodash');
 const cp = require('child_process');
 const AsyncMutex = require('async-mutex');
-const fs = require('fs');
-const { IpAddress, IpRange } = require('cidr-calc');
+const config = require('./lib/config');
+const { addressesToSubnets } = require('./lib/addresses');
 const IpCommand = require('./lib/ip').IpCommand;
 const KubeConfig = require('./lib/k8s').KubeConfig;
-const ManagedWatch = require('./lib/watch').ManagedWatch;
 const logger = require('./lib/logger').logger;
-const yaml = require('js-yaml');
+const { METALLB_RESOURCES, resolveMetalLBState } = require('./lib/metallb');
+const ManagedWatch = require('./lib/watch').ManagedWatch;
+const PeerSessionHealth = require('./lib/peer-health').PeerSessionHealth;
+const RouteTable = require('./lib/route-table').RouteTable;
 
 const kc = new KubeConfig();
 kc.loadFromDefault();
@@ -15,52 +17,15 @@ kc.loadFromDefault();
 const ip = new IpCommand({ logger });
 const mutex = new AsyncMutex.Mutex();
 
-// interval time period
-const MAX_RECONCILE_WAIT = process.env.MAX_RECONCILE_WAIT || 60 * 1000;
-
-// route table
-const TABLE_WEIGHT = process.env.TABLE_WEIGHT || 20;
-const TABLE_NAME = TABLE_WEIGHT;
-
-// rules
-const rule_props = { table: TABLE_NAME };
-const rule_args = [];
-
-const RULE_PRIORITY = process.env.RULE_PRIORITY || 20;
-rule_props['priority'] = RULE_PRIORITY;
-
-/**
- * This value should be in hex format to match the output of the ip command
- */
-const RULE_FWMARK = process.env.RULE_FWMARK;
-if (RULE_FWMARK) {
-  rule_props['fwmark'] = RULE_FWMARK;
-}
-
-// convert props to arg syntax for ease of use
-for (const property in rule_props) {
-  rule_args.push(property, rule_props[property]);
-}
-
-// route settings
-const PEER_WEIGHT = process.env.PEER_WEIGHT || 100;
-const DESTINATION = 'default';
-
-// metallb settings
-const METALLB_NAMESPACE = process.env.METALLB_NAMESPACE;
-const METALLB_CONFIGMAP_NAME = process.env.METALLB_CONFIGMAP_NAME || 'config';
-const K8S_NAMESPACE_FILE =
-  '/var/run/secrets/kubernetes.io/serviceaccount/namespace';
-
-const METALLB_STATIC_FILE = process.env.METALLB_STATIC_FILE;
-const METALLB_STATIC_FILE_WAIT = process.env.METALLB_STATIC_FILE_WAIT || 5000;
-
-const METALLB_USE_CRDS = process.env.METALLB_USE_CRDS;
-
-const NODE_NAME = process.env.NODE_NAME;
-
-const PRE_RECONCILE_SCRIPT_PATH = process.env.PRE_RECONCILE_SCRIPT_PATH;
-const POST_RECONCILE_SCRIPT_PATH = process.env.POST_RECONCILE_SCRIPT_PATH;
+const routeTable = new RouteTable({
+  ip,
+  logger,
+  table: config.TABLE_NAME,
+  destination: config.DESTINATION,
+  defaultWeight: config.PEER_WEIGHT,
+  ruleProps: config.RULE_PROPS,
+  ruleArgs: config.RULE_ARGS
+});
 
 // globals
 let metallb_loaded = false;
@@ -74,39 +39,45 @@ let metallb_peers = [];
 let metallb_peer_weights = {};
 
 /**
+ * the BGPPeer(s) behind each nexthop (may differ due to metallb-nra/address)
+ * { "<nexthop ip>": [{ address: "<peer ip>", healthCheck: true }] }
+ */
+let metallb_peer_sources = {};
+
+/**
  * [ '192.168.57.0/24', '192.168.58.10-192.168.58.30' ]
  */
 let metallb_addresses = [];
+
+// discovered metallb api resources, in METALLB_RESOURCES order
+let metallb_resources = [];
+
+// only populated when FRRK8S_SESSION_HEALTH is enabled and supported
+let peer_health = null;
+let peer_health_timer = null;
 
 // all active ManagedWatch instances
 const watches = [];
 
 /**
- * Should return a list of peer ip addresses
- *
- * @returns array
+ * run a pre/post reconcile script, failures are logged but not fatal
  */
-async function getPeers() {
-  //return ["172.29.0.1", "172.29.0.2"];
-  return metallb_peers;
-}
+function runHook(name, path) {
+  if (!path) {
+    return;
+  }
 
-async function getPeerWeights() {
-  return metallb_peer_weights;
-}
+  logger.verbose(`executing ${name}: ${path}`);
+  const res = cp.spawnSync(path, [], {
+    timeout: 10 * 1000
+  });
 
-/**
- * Should return a list of address/cidr entries OR
- * ranges in the form of <ip low>-<ip high>
- *
- * ranges are automatically translated to cidrs for the range for injection
- * into the kernel routing table
- *
- * @returns array
- */
-async function getAddresses() {
-  //return ["192.168.57.0/24", "172.28.42.32-172.28.42.63", "invalid/24", "foo-bar", "bar-baz-foo"];
-  return metallb_addresses;
+  const message = `executed ${path}: code=${res.status}, signal=${res.signal}, stdout=${res.stdout}, stderr=${res.stderr}`;
+  if (res.status != 0) {
+    logger.warn(message);
+  } else {
+    logger.debug(message);
+  }
 }
 
 /**
@@ -122,14 +93,23 @@ async function _reconcile() {
   mutex.cancel();
 
   // immediately make copies of global vars to avoid race conditions
-  let peers = await getPeers();
-  peers = [...new Set(peers)];
+  let peers = [...new Set(metallb_peers)];
+  const peerWeights = Object.assign({}, metallb_peer_weights);
+  const addresses = [...new Set(metallb_addresses)];
 
-  let peer_weights = await getPeerWeights();
-  peer_weights = Object.assign({}, peer_weights);
+  if (peer_health && metallb_loaded) {
+    const res = peer_health.filter(peers, metallb_peer_sources);
+    peers = res.nexthops;
 
-  let addresses = await getAddresses();
-  addresses = [...new Set(addresses)];
+    // re-evaluate once a hold-down expires
+    clearTimeout(peer_health_timer);
+    peer_health_timer = null;
+    if (res.recheckIn !== null) {
+      peer_health_timer = setTimeout(() => {
+        reconcile();
+      }, res.recheckIn + 100);
+    }
+  }
 
   // run exclusive
   try {
@@ -141,265 +121,18 @@ async function _reconcile() {
         return;
       }
 
-      if (PRE_RECONCILE_SCRIPT_PATH) {
-        logger.verbose(
-          `executing PRE_RECONCILE_SCRIPT_PATH: ${PRE_RECONCILE_SCRIPT_PATH}`
-        );
-        let res = cp.spawnSync(PRE_RECONCILE_SCRIPT_PATH, [], {
-          timeout: 10 * 1000
-        });
+      runHook('PRE_RECONCILE_SCRIPT_PATH', config.PRE_RECONCILE_SCRIPT_PATH);
 
-        let message = `executed ${PRE_RECONCILE_SCRIPT_PATH}: code=${res.status}, signal=${res.signal}, stdout=${res.stdout}, stderr=${res.stderr}`;
-        if (res.status != 0) {
-          logger.warn(message);
-        } else {
-          logger.debug(message);
-        }
-      }
+      await routeTable.syncRoutes(peers, peerWeights);
+      await routeTable.syncRules(
+        addressesToSubnets(addresses, logger),
+        peers.length > 0
+      );
 
-      let args = [];
-
-      //logger.info('skipping reconcile, development debug');
-      //return;
-
-      //////// step 1, create the routing table as appropriate /////////
-      // using numeric value now so all tables implicitly exist already
-
-      //////// step 2, populate the routing table as appropriate /////////
-
-      // if peers is empty, both the table and the rules entries should be wiped out
-      if (peers.length > 0) {
-        let routes;
-
-        try {
-          args = ['route', 'show', 'table', TABLE_NAME];
-          routes = await ip.exec(args);
-          routes = routes.parsed;
-        } catch (e) {
-          // exists but no entries yet in kernel land
-          if (e.code == 2) {
-            routes = [];
-          } else {
-            throw e;
-          }
-        }
-
-        let current_gateways = [];
-        for (let route of routes) {
-          if (route.dst != DESTINATION) {
-            logger.warn(
-              'removing imposeter route: %s from table %s',
-              route.dst,
-              TABLE_NAME
-            );
-            args = ['route', 'del', route.dst, 'table', TABLE_NAME];
-            await ip.exec(args);
-            continue;
-          } else {
-            if (route.gateway) {
-              current_gateways.push(route.gateway);
-            }
-            if (route.nexthops) {
-              for (let hop of route.nexthops) {
-                if (hop.gateway) {
-                  current_gateways.push(hop.gateway);
-                }
-              }
-            }
-          }
-        }
-
-        current_gateways = [...new Set(current_gateways)];
-        let intersection = peers.filter(x => current_gateways.includes(x));
-
-        if (
-          intersection.length != peers.length ||
-          current_gateways.length != peers.length
-        ) {
-          logger.info(
-            'setting routing rule %s for table %s (%d) with peers %s',
-            DESTINATION,
-            TABLE_NAME,
-            TABLE_WEIGHT,
-            peers.join(', ')
-          );
-          args = ['route', 'replace', DESTINATION, 'table', TABLE_NAME];
-          for (const peer of peers) {
-            args.push(
-              'nexthop',
-              'via',
-              peer,
-              'weight',
-              peer_weights[peer] ? peer_weights[peer] : PEER_WEIGHT
-            );
-          }
-          await ip.exec(args);
-        } else {
-          // everything seems to be in order
-        }
-      } else {
-        // remove the rule(s)
-        logger.warn(
-          'empty peers, removing all rules referencing routing table'
-        );
-        await ip.clearRulesByTable(TABLE_NAME);
-
-        // delete rule from table
-        logger.warn('empty peers, removing all entries from routing table');
-        args = ['route', 'del', DESTINATION, 'table', TABLE_NAME];
-        try {
-          await ip.exec(args);
-        } catch (e) {
-          // 2 = rule already deleted from table
-          if (e.code != 2) {
-            throw e;
-          }
-        }
-      }
-
-      //////// step 3, manage routing rules instructing usage of the routing table as appropriate /////////
-
-      let subnets = [];
-      for (const address of addresses) {
-        // sanity check cidr entries
-        if (address.includes('/')) {
-          try {
-            let re = new RegExp(
-              '^([0-9]{1,3}.){3}[0-9]{1,3}(/([0-9]|[1-2][0-9]|3[0-2]))?$'
-            );
-            if (!re.test(address)) {
-              throw new Error(`invalid ip/cidr: %s`);
-            }
-            subnets.push(address);
-          } catch (e) {
-            logger.error('failed to parse address: %s', address);
-          }
-        }
-
-        // convert ranges to applicable cidrs
-        if (address.includes('-')) {
-          let parts = address.split('-');
-          try {
-            let ipRange = new IpRange(
-              IpAddress.of(parts[0]),
-              IpAddress.of(parts[1])
-            );
-            let cidrs = ipRange.toCidrs();
-            for (let cidr of cidrs) {
-              subnets.push(`${cidr.prefix}/${cidr.prefixLen}`);
-            }
-          } catch (e) {
-            logger.error('failed to parse address: %s', address);
-          }
-        }
-      }
-
-      // ensure unique values
-      subnets = [...new Set(subnets)];
-
-      let rules = await ip.exec(['rule', 'show', 'table', TABLE_NAME]);
-      rules = rules.parsed;
-      if (subnets.length > 0 && peers.length > 0) {
-        // create a new routing rule for each relevant subnet
-        for (const subnet of subnets) {
-          let lookup = {};
-          lookup.src = subnet.split('/')[0];
-          lookup.srclen = subnet.split('/')[1];
-          lookup = Object.assign({}, lookup, rule_props);
-
-          let matches = await ip.getRulesByProperties(lookup, TABLE_NAME);
-
-          if (matches.length == 0) {
-            logger.info('creating routing rule for subnet: %s', subnet);
-            args = ['rule', 'add', 'from', subnet, ...rule_args];
-            await ip.exec(args);
-          }
-
-          if (matches.length == 1) {
-            logger.verbose(
-              'routing rule already exists for subnet: %s',
-              subnet
-            );
-          }
-
-          if (matches.length > 1) {
-            // leave the lowest numbered match intact
-            for (let i = matches.length - 1; i > 0; i--) {
-              let rule = matches[i];
-              logger.warn('removing duplicate rule:', rule);
-              await ip.deleteRule(rule);
-            }
-          }
-        }
-
-        // remove any rules which do NOT match
-        for (const rule of rules) {
-          if (!rule.priority) {
-            continue;
-          }
-
-          let match = false;
-          for (const subnet of subnets) {
-            let lookup = {};
-            lookup.src = subnet.split('/')[0];
-            lookup.srclen = subnet.split('/')[1];
-            lookup = Object.assign({}, lookup, rule_props);
-
-            // TODO: make this work with ipv6
-            // fill in the missing srclen when it is /32
-            rule.srclen = rule.srclen || 32;
-
-            let rmatch = true;
-            for (const property in lookup) {
-              if (String(lookup[property]) != String(rule[property])) {
-                rmatch = false;
-                break;
-              }
-            }
-
-            if (rmatch) {
-              match = true;
-              break;
-            }
-          }
-
-          if (!match) {
-            logger.warn('removing imposter rule:', rule);
-            await ip.deleteRule(rule);
-          }
-        }
-      } else {
-        // only clean if peers is > 0 because if 0 rules are already wiped with
-        // earlier logic
-        if (peers.length > 0) {
-          // cleanup
-          logger.warn(
-            'empty subnets, removing all rules referencing routing table %s (%d)',
-            TABLE_NAME,
-            TABLE_WEIGHT
-          );
-          await ip.clearRulesByTable(TABLE_NAME);
-        }
-      }
-
-      if (POST_RECONCILE_SCRIPT_PATH) {
-        logger.verbose(
-          `executing POST_RECONCILE_SCRIPT_PATH: ${POST_RECONCILE_SCRIPT_PATH}`
-        );
-        let res = cp.spawnSync(POST_RECONCILE_SCRIPT_PATH, [], {
-          timeout: 10 * 1000
-        });
-
-        let message = `executed ${POST_RECONCILE_SCRIPT_PATH}: code=${res.status}, signal=${res.signal}, stdout=${res.stdout}, stderr=${res.stderr}`;
-        if (res.status != 0) {
-          logger.warn(message);
-        } else {
-          logger.debug(message);
-        }
-      }
+      runHook('POST_RECONCILE_SCRIPT_PATH', config.POST_RECONCILE_SCRIPT_PATH);
 
       logger.info('reconcile finished');
-      if (process.env.ONESHOT == '1') {
+      if (config.ONESHOT) {
         logger.info('exiting due to ONESHOT');
         process.exit(0);
       }
@@ -421,314 +154,45 @@ const reconcile = _.throttle(_reconcile, 1000 * 3, {
 });
 
 /**
- * setup peers and addresses
- *
- * @param {*} data
- */
-async function processMetalLBConfigMapData(data) {
-  metallb_loaded = false;
-  await mutex.waitForUnlock();
-
-  let peers = [];
-  let peer_data = _.get(data, 'peers', []);
-  for (let peer of peer_data) {
-    if (peer['peer-address']) {
-      peers.push(peer['peer-address']);
-    }
-  }
-
-  let addresses = [];
-  let address_data = _.get(data, 'address-pools', []);
-  for (let pool of address_data) {
-    if (_.get(pool, 'protocol', '').toLowerCase() != 'bgp') {
-      logger.verbose(
-        'skipping pool %s due to non-bgp protocol %s',
-        pool.name,
-        pool.protocol
-      );
-      continue;
-    }
-
-    if (pool.addresses && pool.addresses.length > 0) {
-      addresses.push(...pool.addresses);
-    }
-  }
-
-  metallb_peers = peers;
-  metallb_addresses = addresses;
-  metallb_loaded = true;
-}
-
-/**
- * watch the static file
- */
-async function setupMetalLBStaticFileWatch() {
-  logger.info(`starting watch static file ${METALLB_STATIC_FILE}`);
-  const staticFilePath = METALLB_STATIC_FILE;
-  setInterval(async function () {
-    logger.verbose('refresh metallb addresses');
-    let data = fs.readFileSync(staticFilePath, {
-      encoding: 'utf8',
-      flag: 'r'
-    });
-    data = yaml.load(data);
-    await processMetalLBConfigMapData(data);
-  }, METALLB_STATIC_FILE_WAIT);
-}
-
-async function getMetalLBNamespace() {
-  let ns = METALLB_NAMESPACE;
-
-  // if running in k8s determine using file
-  if (!ns) {
-    if (fs.existsSync(K8S_NAMESPACE_FILE)) {
-      ns = fs.readFileSync(K8S_NAMESPACE_FILE, {
-        encoding: 'utf8',
-        flag: 'r'
-      });
-    }
-  }
-
-  // fallback to default ns
-  if (!ns) {
-    ns = 'metallb-system';
-  }
-
-  return ns;
-}
-
-/**
- * watch the configmap
- */
-async function setupMetalLBConfigMapWatch() {
-  const ns = await getMetalLBNamespace();
-  const cf = METALLB_CONFIGMAP_NAME;
-
-  logger.info(`starting watch on k8s configmap ${ns}/${cf}`);
-
-  const processConfigMap = async configmap => {
-    let data = _.get(configmap, 'data.config', '{}');
-    data = yaml.load(data);
-    await processMetalLBConfigMapData(data);
-    await reconcile();
-  };
-
-  const watch = new ManagedWatch(kc, {
-    path: `/api/v1/namespaces/${ns}/configmaps`,
-    queryParams: { fieldSelector: `metadata.name=${cf}` },
-    logger,
-    onSync: async items => {
-      if (items.length > 0) {
-        logger.info('metallb configmap synced');
-        await processConfigMap(items[0]);
-      } else {
-        logger.warn('metallb configmap not found');
-        await processMetalLBConfigMapData({});
-        await reconcile();
-      }
-    },
-    onEvent: async (type, apiObj) => {
-      switch (type) {
-        case 'ADDED':
-        case 'MODIFIED':
-          logger.info('metallb configmap added/modified');
-          await processConfigMap(apiObj);
-          break;
-        case 'DELETED':
-          logger.warn('metallb configmap deleted from watch');
-          await processMetalLBConfigMapData({});
-          await reconcile();
-          break;
-        default:
-          logger.error(
-            'unknown operation on metallb configmap watch: %s',
-            type
-          );
-          break;
-      }
-    },
-    onError: handleWatchError
-  });
-
-  watches.push(watch);
-  watch.start();
-}
-
-/**
- * purpose of this function is to populate the global vars of peers etc so when reconcile happens it has valid/fresh data
+ * fetch the metallb CRDs and populate the global vars of peers etc so when
+ * reconcile happens it has valid/fresh data
  */
 async function _processMetalLBCRDData(options = {}) {
   await mutex.waitForUnlock();
 
-  let newPeers = [];
-  let newPeerWeights = {};
-  let newAddresses = [];
-
-  let ns = await getMetalLBNamespace();
-
-  let peerResource = crd_resources.find(resource => {
-    return resource.name == 'bgppeers';
-  });
-
-  let poolResource = crd_resources.find(resource => {
-    return resource.name == 'ipaddresspools';
-  });
-
-  let advResource = crd_resources.find(resource => {
-    return resource.name == 'bgpadvertisements';
-  });
-
-  let nsPath = '';
   // MetalLB currently only watches CRDs in the deployed namespace
-  nsPath = `/namespaces/${ns}`;
-
-  let peers = await kc.getAll(
-    `/apis/${peerResource.groupVersion}${nsPath}/bgppeers`
-  );
-  let pools = await kc.getAll(
-    `/apis/${poolResource.groupVersion}${nsPath}/ipaddresspools`
-  );
-  let advertisements = await kc.getAll(
-    `/apis/${advResource.groupVersion}${nsPath}/bgpadvertisements`
-  );
-
-  for (const peer of peers) {
-    let labels = _.get(peer, 'metadata.labels', {});
-    let peerAllowed = true;
-
-    // https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#resources-that-support-set-based-requirements
-    let nodeSelectors = _.get(peer, 'spec.nodeSelectors');
-    if (Array.isArray(nodeSelectors) && nodeSelectors.length > 0) {
-      let node = await kc.makeHttpRestRequest(
-        `/api/v1/nodes/${NODE_NAME}`,
-        'GET'
-      );
-      node = node.body;
-
-      // defaulting to false, if *any* of the selectors is true then peer is allowed
-      peerAllowed = false;
-      let i = 0;
-      do {
-        logger.debug(`asserting peer labelSelector %j`, nodeSelectors[i]);
-        peerAllowed = await kc.assertLabelSelector(node, nodeSelectors[i]);
-        if (!peerAllowed) {
-          logger.info(
-            `ignoring peer %s due to nodeSelectors`,
-            peer.spec.peerAddress
-          );
-        }
-        i++;
-      } while (!peerAllowed && i < nodeSelectors.length);
-    }
-
-    if (peerAllowed) {
-      let label = 'metallb-nra/enabled';
-      if (label in labels) {
-        let enabled = labels[label];
-        if (['0', 'false', 'no'].includes(enabled)) {
-          peerAllowed = false;
-          logger.info(
-            `ignoring peer %s due to ${label} label`,
-            peer.spec.peerAddress
-          );
-        }
-      }
-    }
-
-    if (peerAllowed) {
-      let label = 'metallb-nra/address';
-      let address = peer.spec.peerAddress;
-      if (label in labels) {
-        address = labels[label];
-        logger.info(
-          `rewriting peer (%s) address from %s to %s due to ${label} label`,
-          peer.metadata.name,
-          peer.spec.peerAddress,
-          labels[label]
-        );
-      }
-
-      label = 'metallb-nra/weight';
-      if (label in labels) {
-        // TODO: there currently is no way to query the weight which make comparison impossible
-        // disabling for now until a proper solution is in place
-        // newPeerWeights[address] = labels[label];
-      }
-
-      newPeers.push(address);
-    }
-  }
-
-  /**
-   * NOTE: purposely ignoring spec.nodeSelectors here for DSR-like scenarios
-   */
-  for (const advertisement of advertisements) {
-    let add_all = false;
-
-    const ipAddressPools = _.get(advertisement, 'spec.ipAddressPools', []);
-    const ipAddressPoolSelectors = _.get(
-      advertisement,
-      'spec.ipAddressPoolSelectors',
-      []
+  const lists = [];
+  for (const resource of metallb_resources) {
+    lists.push(
+      await kc.getAll(
+        `/apis/${resource.groupVersion}/namespaces/${config.METALLB_NAMESPACE}/${resource.name}`
+      )
     );
-
-    // empty selectors means select all pools
-    if (!ipAddressPools && !ipAddressPoolSelectors) {
-      add_all = true;
-    }
-
-    if (!add_all) {
-      // NOTE: ipAddressPools and ipAddressPoolSelectors are combined logically so if *either* passes the pool should be included
-
-      if (ipAddressPools.length > 0) {
-        for (const poolName of ipAddressPools) {
-          for (const pool of pools) {
-            if (poolName == pool.metadata.name) {
-              newAddresses.push(...pool.spec.addresses);
-            }
-          }
-        }
-      }
-
-      if (ipAddressPoolSelectors.length > 0) {
-        for (const pool of pools) {
-          let poolAllowed = false;
-          let i = 0;
-          do {
-            logger.debug(
-              `asserting pool labelSelector %j`,
-              ipAddressPoolSelectors[i]
-            );
-            poolAllowed = await kc.assertLabelSelector(
-              pool,
-              ipAddressPoolSelectors[i]
-            );
-            i++;
-          } while (!poolAllowed && i < ipAddressPoolSelectors.length);
-
-          if (poolAllowed) {
-            newAddresses.push(...pool.spec.addresses);
-          } else {
-            logger.debug(
-              `pool %s does not match ipAddressPoolSelectors`,
-              pool.metadata.name
-            );
-          }
-        }
-      }
-    }
-
-    if (add_all) {
-      for (const pool of pools) {
-        newAddresses.push(...pool.spec.addresses);
-      }
-    }
   }
+  const [peers, pools, advertisements] = lists;
+
+  const state = await resolveMetalLBState(
+    { peers, pools, advertisements },
+    {
+      getNode: async () => {
+        const res = await kc.makeHttpRestRequest(
+          `/api/v1/nodes/${config.NODE_NAME}`,
+          'GET'
+        );
+        return res.body;
+      },
+      assertLabelSelector: (apiObj, selector) => {
+        return kc.assertLabelSelector(apiObj, selector);
+      },
+      logger
+    }
+  );
 
   // atomic swap — only update globals after all data is successfully fetched
-  metallb_peers = [...new Set(newPeers)];
-  metallb_peer_weights = newPeerWeights;
-  metallb_addresses = [...new Set(newAddresses)];
+  metallb_peers = state.peers;
+  metallb_peer_weights = state.peerWeights;
+  metallb_peer_sources = state.peerSources;
+  metallb_addresses = state.addresses;
   metallb_loaded = true;
 
   // NOTE: this is here to make 'trailing' invocations atomic
@@ -775,15 +239,28 @@ function handleWatchError(e) {
       logger.error('k8s api refused connection, exiting: %s', e);
       process.exit(1);
   }
+
+  // retrying will not fix missing/invalid credentials or rbac, without data
+  // reconciles are skipped entirely so exit to make the problem visible
+  switch (e && e.statusCode) {
+    case 401:
+    case 403:
+      logger.error('k8s api denied access, exiting: %s', e);
+      process.exit(1);
+  }
 }
 
 /**
- * create new watch
+ * create a watch which refreshes the metallb data on any change
  *
  * each watch is a single long-lived loop which handles its own reconnects,
  * dead peer detection, and backoff
  */
-function createWatch(path, queryParams = {}, shouldProcess = () => true) {
+function createMetalLBWatch(
+  path,
+  queryParams = {},
+  shouldProcess = () => true
+) {
   const watch = new ManagedWatch(kc, {
     path,
     queryParams,
@@ -801,21 +278,15 @@ function createWatch(path, queryParams = {}, shouldProcess = () => true) {
         return;
       }
 
+      const name = _.get(apiObj, 'metadata.name');
       switch (type) {
         case 'ADDED':
         case 'MODIFIED':
-          logger.info(
-            `${watch.name} (${_.get(apiObj, 'metadata.name')}) added/modified`
-          );
+          logger.info(`${watch.name} (${name}) added/modified`);
           await processMetalLBCRDData({ reconcile: true });
           break;
         case 'DELETED':
-          logger.warn(
-            `${watch.name} (${_.get(
-              apiObj,
-              'metadata.name'
-            )}) deleted from watch`
-          );
+          logger.warn(`${watch.name} (${name}) deleted from watch`);
           await processMetalLBCRDData({ reconcile: true });
           break;
         default:
@@ -833,27 +304,31 @@ function createWatch(path, queryParams = {}, shouldProcess = () => true) {
 }
 
 /**
- * watch the crds
+ * watch the metallb crds, and the local node for bgppeer nodeSelectors
  */
-async function setupMetalLBCRDsWatches() {
+async function setupMetalLBWatches() {
+  metallb_resources = await kc.requireAPIResources(
+    'metallb.io',
+    METALLB_RESOURCES,
+    resourceName => {
+      return `metallb CRD ${resourceName}.metallb.io is not available, is metallb installed?`;
+    }
+  );
+
   logger.info(`starting crd watches`);
-
-  let ns = await getMetalLBNamespace();
-  let nsPath = '';
-  // MetalLB currently only watches CRDs in the deployed namespace
-  nsPath = `/namespaces/${ns}`;
-
-  for (const resource of crd_resources) {
-    createWatch(`/apis/${resource.groupVersion}${nsPath}/${resource.name}`);
+  for (const resource of metallb_resources) {
+    createMetalLBWatch(
+      `/apis/${resource.groupVersion}/namespaces/${config.METALLB_NAMESPACE}/${resource.name}`
+    );
   }
 
-  if (NODE_NAME) {
+  if (config.NODE_NAME) {
     // node labels are relevant for bgppeer nodeSelectors
     // only label changes are relevant, ignore status heartbeats etc
     let lastLabels;
-    createWatch(
+    createMetalLBWatch(
       '/api/v1/nodes',
-      { fieldSelector: `metadata.name=${NODE_NAME}` },
+      { fieldSelector: `metadata.name=${config.NODE_NAME}` },
       (type, apiObj) => {
         const labels = _.get(apiObj, 'metadata.labels', {});
         // SYNC (list) seeds the labels so the first heartbeat is ignored
@@ -867,79 +342,118 @@ async function setupMetalLBCRDsWatches() {
   }
 }
 
-const crd_resources = [];
+/**
+ * watch frr-k8s BGPSessionState for the local node
+ *
+ * throws (exiting the process) when frr-k8s is not in use
+ */
+async function setupFRRK8sSessionHealth() {
+  if (!config.NODE_NAME) {
+    logger.warn('FRRK8S_SESSION_HEALTH requires NODE_NAME, disabled');
+    return;
+  }
 
-// node does not get default signal handling when running as pid 1 (ie: in a
-// container without an init process) so explicitly exit on termination
-for (const signal of ['SIGTERM', 'SIGINT']) {
-  process.once(signal, async () => {
-    logger.info(`received ${signal}, exiting`);
-    for (const watch of watches) {
-      watch.stop();
+  // explicitly enabled but unusable is a misconfiguration, fail loudly
+  const [resource] = await kc.requireAPIResources(
+    'frrk8s.metallb.io',
+    ['bgpsessionstates'],
+    () => {
+      return 'FRRK8S_SESSION_HEALTH enabled but bgpsessionstates.frrk8s.metallb.io is not available';
     }
+  );
 
-    // give an in-progress reconcile a moment to finish
-    await Promise.race([
-      mutex.waitForUnlock(),
-      new Promise(resolve => setTimeout(resolve, 5 * 1000))
-    ]);
-    process.exit(0);
+  logger.info(`starting frr-k8s session health watch`);
+  peer_health = new PeerSessionHealth({
+    logger,
+    holdDown: Number(config.FRRK8S_SESSION_HEALTH_HOLDDOWN)
   });
+
+  // frr-k8s writes the state into the namespace it is deployed to, which is
+  // the metallb namespace when deployed as part of metallb
+  const watch = new ManagedWatch(kc, {
+    path: `/apis/${resource.groupVersion}/namespaces/${config.METALLB_NAMESPACE}/bgpsessionstates`,
+    queryParams: {
+      labelSelector: `frrk8s.metallb.io/node=${config.NODE_NAME}`
+    },
+    logger,
+    onSync: async items => {
+      if (peer_health.sync(items)) {
+        await reconcile();
+      }
+    },
+    onEvent: async (type, apiObj) => {
+      if (peer_health.update(type, apiObj)) {
+        const status = _.get(apiObj, 'status', {});
+        logger.info(
+          `bgp session ${status.peer} ${type.toLowerCase()}: bgp=${
+            status.bgpStatus
+          } bfd=${status.bfdStatus}`
+        );
+        await reconcile();
+      }
+    },
+    onError: handleWatchError
+  });
+  watches.push(watch);
+  watch.start();
 }
 
-// start the run loop
-(async () => {
-  if (process.env.CLEANANDEXIT == '1') {
-    logger.info('cleaning and exiting');
-
-    // wipe rules
-    logger.info(`clearing rules associated with table: ${TABLE_NAME}`);
-    await ip.clearRulesByTable(TABLE_NAME);
-
-    // flush table
-    logger.info(`flushing route table: ${TABLE_NAME}`);
-    await ip.flushTable(TABLE_NAME);
-
-    process.exit(0);
-  }
-
-  // development
-  if (METALLB_STATIC_FILE) {
-    await setupMetalLBStaticFileWatch();
-  }
-
-  if (!METALLB_STATIC_FILE) {
-    if (METALLB_USE_CRDS) {
-      let resources = await kc.getAPIResourcesByGroup('metallb.io');
-      for (const resourceName of [
-        'bgppeers',
-        'ipaddresspools',
-        'bgpadvertisements'
-      ]) {
-        const r = resources.find(resource => {
-          return resource.name == resourceName;
-        });
-        crd_resources.push(r);
+/**
+ * node does not get default signal handling when running as pid 1 (ie: in a
+ * container without an init process) so explicitly exit on termination
+ */
+function installSignalHandlers() {
+  for (const signal of ['SIGTERM', 'SIGINT']) {
+    process.once(signal, async () => {
+      logger.info(`received ${signal}, exiting`);
+      for (const watch of watches) {
+        watch.stop();
       }
-      await setupMetalLBCRDsWatches();
-    } else {
-      await setupMetalLBConfigMapWatch();
-    }
+
+      // give an in-progress reconcile a moment to finish
+      await Promise.race([
+        mutex.waitForUnlock(),
+        new Promise(resolve => setTimeout(resolve, 5 * 1000))
+      ]);
+      process.exit(0);
+    });
   }
+}
 
-  if (MAX_RECONCILE_WAIT > 0) {
-    let wait = MAX_RECONCILE_WAIT;
-    if (wait < 1000) {
-      wait = 1000;
-    }
-
+/**
+ * periodically reconcile to correct out of band changes to the table/rules
+ */
+function startReconcileInterval() {
+  if (config.MAX_RECONCILE_WAIT > 0) {
+    const wait = Math.max(config.MAX_RECONCILE_WAIT, 1000);
     setInterval(async () => {
       logger.info('reconciling due to max wait');
       await reconcile();
     }, wait);
   }
+}
 
-  // manually trigger the fist reconcile
+installSignalHandlers();
+
+// start the run loop
+(async () => {
+  if (config.CLEAN_AND_EXIT) {
+    logger.info('cleaning and exiting');
+    await routeTable.clear();
+    process.exit(0);
+  }
+
+  // first so a misconfiguration exits before anything else is started
+  if (config.FRRK8S_SESSION_HEALTH) {
+    await setupFRRK8sSessionHealth();
+  }
+
+  // metallb is configured exclusively via CRDs
+  await setupMetalLBWatches();
+
+  startReconcileInterval();
+
+  // manually trigger the first reconcile
   await reconcile();
 })().catch(e => {
   logger.error('uncaught error', e);
