@@ -12,29 +12,31 @@ on:
       - master
       - next
 
+# cancel previous runs for the same branch/tag
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
 
     steps:
-      - name: cancel previous runs
-        uses: styfle/cancel-workflow-action@0.6.0
-        with:
-          access_token: ${{ github.token }}
+      - uses: actions/checkout@v4
 
-      - uses: actions/checkout@v2
+      # maintained qemu/binfmt (multiarch/qemu-user-static is unmaintained and
+      # its old qemu intermittently segfaults node on emulated platforms)
+      - name: set up qemu
+        uses: docker/setup-qemu-action@v3
+
+      - name: set up docker buildx
+        uses: docker/setup-buildx-action@v3
 
       - name: docker build
         run: |
-          export ARCH=$([ $(uname -m) = "x86_64" ] && echo "amd64" || echo "arm64")
-          mkdir -p ~/.docker/cli-plugins/
-          wget -qO ~/.docker/cli-plugins/docker-buildx https://github.com/docker/buildx/releases/download/v0.8.1/buildx-v0.8.1.linux-${ARCH}
-          chmod a+x ~/.docker/cli-plugins/docker-buildx
           docker info
           docker buildx version
-          docker run --rm --privileged multiarch/qemu-user-static --reset -p yes
-          docker buildx create --name xbuilder --use
-          docker buildx inspect --bootstrap
           .github/bin/docker-release.sh
 
         env:
@@ -42,5 +44,4 @@ jobs:
           DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
           GHCR_USERNAME: ${{ secrets.GHCR_USERNAME }}
           GHCR_PASSWORD: ${{ secrets.GHCR_PASSWORD }}
-          DOCKER_CLI_EXPERIMENTAL: enabled
           DOCKER_BUILD_PLATFORM: linux/amd64,linux/arm/v7,linux/arm64,linux/s390x,linux/ppc64le
