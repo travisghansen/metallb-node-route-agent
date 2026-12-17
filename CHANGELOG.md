@@ -1,3 +1,10 @@
+# v0.5.1
+
+Released 2026-12-16
+
+- fix `undefined` peer/status in session health logs when frr-k8s (re)creates
+  `BGPSessionState` objects (ie: frr-k8s pod restarts)
+
 # v0.5.0
 
 Released 2026-12-16

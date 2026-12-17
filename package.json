@@ -1,6 +1,6 @@
 {
   "name": "metallb-node-route-agent",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "manage node routes",
   "main": "agent.js",
   "scripts": {

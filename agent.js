@@ -382,13 +382,8 @@ async function setupFRRK8sSessionHealth() {
       }
     },
     onEvent: async (type, apiObj) => {
+      // changes are logged by peer_health
       if (peer_health.update(type, apiObj)) {
-        const status = _.get(apiObj, 'status', {});
-        logger.info(
-          `bgp session ${status.peer} ${type.toLowerCase()}: bgp=${
-            status.bgpStatus
-          } bfd=${status.bfdStatus}`
-        );
         await reconcile();
       }
     },
