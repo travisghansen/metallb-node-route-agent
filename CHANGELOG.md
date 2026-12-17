@@ -1,3 +1,11 @@
+# chart 0.4.6
+
+Released 2026-12-17
+
+- new values: `updateStrategy`, `revisionHistoryLimit`, `minReadySeconds`,
+  `terminationGracePeriodSeconds`, `dnsPolicy`, `podLabels`, `extraVolumes` and
+  `extraVolumeMounts` (all unset by default, rendered output is unchanged)
+
 # v0.5.1
 
 Released 2026-12-16

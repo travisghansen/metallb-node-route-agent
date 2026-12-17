@@ -5,6 +5,16 @@ metadata:
   labels:
     {{- include "metallb-node-route-agent.labels" . | nindent 4 }}
 spec:
+  {{- with .Values.updateStrategy }}
+  updateStrategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- if not (kindIs "invalid" .Values.revisionHistoryLimit) }}
+  revisionHistoryLimit: {{ .Values.revisionHistoryLimit }}
+  {{- end }}
+  {{- if .Values.minReadySeconds }}
+  minReadySeconds: {{ .Values.minReadySeconds }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "metallb-node-route-agent.selectorLabels" . | nindent 6 }}
@@ -17,6 +27,9 @@ spec:
       {{- end }}
       labels:
         {{- include "metallb-node-route-agent.selectorLabels" . | nindent 8 }}
+      {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
     spec:
       {{- if .Values.priorityClassName }}
       priorityClassName: {{ .Values.priorityClassName | quote }}
@@ -28,6 +41,12 @@ spec:
       serviceAccountName: {{ include "metallb-node-route-agent.serviceAccountName" . }}
       hostNetwork: true
       hostIPC: true
+      {{- with .Values.dnsPolicy }}
+      dnsPolicy: {{ . }}
+      {{- end }}
+      {{- if not (kindIs "invalid" .Values.terminationGracePeriodSeconds) }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
@@ -46,6 +65,9 @@ spec:
           - name: configmap
             mountPath: /tmp/config
             readOnly: true
+          {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 10 }}
+          {{- end }}
           env:
           - name: NODE_NAME
             valueFrom:
@@ -78,3 +100,6 @@ spec:
           name: {{ include "metallb-node-route-agent.fullname" . }}
           # 770 in unix decimal
           defaultMode: 504
+      {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 6 }}
+      {{- end }}

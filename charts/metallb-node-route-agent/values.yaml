@@ -48,6 +48,37 @@ extraEnv:
 
 podAnnotations: {}
 
+podLabels: {}
+
+# DaemonSet update strategy, unset uses the k8s default (RollingUpdate, maxUnavailable 1).
+# A restart does not disrupt traffic (the agent exits without clearing its routes/rules), so
+# rolling several nodes at once is safe. Avoid maxSurge: two agents would manage the same node
+# concurrently
+updateStrategy: {}
+#  type: RollingUpdate
+#  rollingUpdate:
+#    maxUnavailable: 33%
+
+# unset uses the k8s default (10)
+revisionHistoryLimit:
+
+minReadySeconds: 0
+
+# unset uses the k8s default (30), the agent waits up to 5s for an in-progress reconcile
+terminationGracePeriodSeconds:
+
+# hostNetwork pods default to the node's DNS, set ClusterFirstWithHostNet to use cluster DNS
+dnsPolicy: ""
+
+extraVolumes: []
+#- name: scripts
+#  configMap:
+#    name: my-scripts
+
+extraVolumeMounts: []
+#- name: scripts
+#  mountPath: /tmp/scripts
+
 podSecurityContext: {}
   # fsGroup: 2000
 
