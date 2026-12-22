@@ -3,6 +3,8 @@
 Released 2026-12-22
 
 - image: base updated to node 24 (`krypton`), node 20 is end-of-life
+- image: `linux/arm/v7` and `linux/s390x` images are no longer published, the
+  node 24 base image is only available for `amd64`, `arm64` and `ppc64le`
 - image: `kubectl` updated to `v1.38.0`, and is now the correct binary for the
   image architecture (previously every arch shipped the `amd64` binary); the
   download is verified against its published sha256
