@@ -172,7 +172,11 @@ RULE_FWMARK=0x14
 
 # development
 
+Requires node `>=22.19.0` (the image uses node 24).
+
 ```
+npm install
+npm run eslint
 sudo -E NODE_NAME=<node> METALLB_NAMESPACE=<ns> MAX_RECONCILE_WAIT=5000 node agent.js
 sudo -E CLEANANDEXIT=1 node agent.js
 

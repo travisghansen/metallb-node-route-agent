@@ -1,3 +1,19 @@
+# v0.6.0
+
+Released 2026-12-22
+
+- image: base updated to node 24 (`krypton`), node 20 is end-of-life
+- image: `kubectl` updated to `v1.38.0`, and is now the correct binary for the
+  image architecture (previously every arch shipped the `amd64` binary); the
+  download is verified against its published sha256
+- requires node `>=22.19.0` when running outside the image
+- dependencies: `@kubernetes/client-node` updated to `2.x`; the deprecated
+  `request` library (and with it every reported `npm audit` vulnerability) has
+  been removed, all api calls now use `undici`; unused `node-fetch`,
+  `query-string`, `uri-js` and `ip-address` removed
+- internal: dev tooling updated to eslint 10 (flat config) and prettier 3; ci
+  actions updated
+
 # chart 0.4.6
 
 Released 2026-12-17
